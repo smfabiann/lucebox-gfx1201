@@ -26,8 +26,11 @@ Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on
 
 > [!NOTE]
 > ### About this fork (`gfx1201-rx9070xt`)
-> Upstream [Luce-Org/lucebox](https://github.com/Luce-Org/lucebox) is built primarily around the **AMD Radeon AI PRO R9700** and **Ryzen AI MAX+** hardware. This fork adapts the engine for consumer **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM)** setups and local model variants:
+> Upstream [Luce-Org/lucebox](https://github.com/Luce-Org/lucebox) is built primarily around the **AMD Radeon AI PRO R9700** and **Ryzen AI MAX+** hardware. This fork adapts the engine for consumer **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM)** setups—see the [`gfx1201-rx9070xt`](../../tree/gfx1201-rx9070xt) branch for the code changes:
 >
+> - **Target model & long-context capability:** Tested with **Inkling 2 Mini** using **ISTA-DASLab (`IQ3_S`)** weights (and optional `Inkling-2-Mini-Uncensored-LoRA.gguf` rank-1 LoRA). On a single 16 GB RX 9070 XT, it is possible to run **192k–256k context** (`q8_0` KV cache, 100% GPU, zero CPU offload) reliably at high speeds:
+>   - **Base `ISTA-DASLab IQ3_S` (256k context, `q8_0` KV):** `1342.52 t/s` (`pp512`) / `1311.74 t/s` (`pp2048`) prefill, `59.01 t/s` (`tg128`) / `57.40 t/s` avg decode, and `1072.48 t/s` prefill / `52.05 t/s` decode at 39k context (`305 MiB` free VRAM).
+>   - **With Uncensored rank-1 LoRA:** `1112–1128 t/s` prefill and `53.0–53.19 t/s` decode (`262 MiB` free VRAM post-5k).
 > - **GPU `Q4_K` `get_rows` kernel** (`server/deps/llama.cpp/ggml/src/ggml-cuda/getrows.cu`): Implements `k_get_rows_q4_K` / `get_rows_cuda_q4_K` for `GGML_TYPE_Q4_K` so quantized `Q4_K` row/embedding lookups execute natively on the GPU.
 > - **Unfused Inkling 2 projection support** (`server/src/inkling2/inkling2_graph.cpp`): Adds fallback graph paths for models using separate `wq`, `wqkv_gate`, `attn_rel`, `attn_sink_proj`, `attn_k_conv_proj`, and `attn_v_conv_proj` tensors instead of fused `wqgrs` / `wk_dyn` / `wv_dyn` weights.
 > - **KV cache `DiskRead` move fix** (`server/src/server/kv/kv_cache.h`): Defines explicit default and defaulted move constructors/assignment operators for `DiskRead` to fix compilation with stricter C++ toolchains.
