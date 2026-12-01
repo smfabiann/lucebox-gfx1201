@@ -20,13 +20,73 @@
 #include "inkling2_cache.h"
 #include "inkling2_graph.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace luce::common {
+
+/// Detect verbatim repetition spirals (single-token runs or periodic multi-token loops)
+/// so Inkling2 aborts runaway decode loops in ~1-2s instead of burning to max_tokens.
+inline bool detect_inkling2_degenerate_loop(const std::vector<int32_t> & toks,
+                                            int min_run_tokens,
+                                            bool post_close,
+                                            int & out_period,
+                                            int & out_reps) {
+    if (min_run_tokens <= 0) return false;
+    const int n = (int) toks.size();
+    if (n <= 1) return false;
+
+    if (n >= min_run_tokens) {
+        const int32_t last = toks[n - 1];
+        int run = 1;
+        for (int j = n - 2; j >= 0 && run < min_run_tokens; --j) {
+            if (toks[j] != last) break;
+            ++run;
+        }
+        if (run >= min_run_tokens) {
+            out_period = 1;
+            out_reps = run;
+            return true;
+        }
+
+        for (int P = 2; P <= 80; ++P) {
+            const int need_reps = std::max(3, (min_run_tokens + P - 1) / P);
+            if (n < need_reps * P) continue;
+            if (toks[n - 1] != toks[n - 1 - P] || toks[n - 1] != toks[n - 1 - 2 * P]) {
+                continue;
+            }
+            bool all_eq = true;
+            for (int r = 1; r < need_reps; ++r) {
+                if (!std::equal(toks.end() - (r + 1) * P, toks.end() - r * P, toks.end() - P)) {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if (all_eq) {
+                out_period = P;
+                out_reps = need_reps;
+                return true;
+            }
+        }
+    }
+
+    if (post_close) {
+        for (int P = 12; P <= 80; ++P) {
+            if (n < 2 * P) break;
+            if (std::equal(toks.end() - 2 * P, toks.end() - P, toks.end() - P)) {
+                out_period = P;
+                out_reps = 2;
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 struct Inkling2BackendConfig {
     std::string                 model_path;

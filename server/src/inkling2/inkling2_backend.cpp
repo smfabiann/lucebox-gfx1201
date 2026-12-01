@@ -712,6 +712,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     };
     ThinkingBudget budget(req.budget_hook, req.n_gen);
 
+    static const int degenerate_min_run = []() {
+        const char * env = std::getenv("LUCE_DEGENERATE_RUN_TOKENS");
+        if (!env || !*env) return 96;
+        char * end = nullptr;
+        long val = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || val < 0 || val > 100000) return 96;
+        return (int) val;
+    }();
+
     bool cancelled = false;
     auto commit = [&](int32_t & tok) -> bool {
         tok = budget.apply(tok).token;
@@ -723,7 +732,22 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             cancelled = true;
             return false;
         }
-        return tok != weights_.eos_id && tok != weights_.eos_chat_id && (int) result.tokens.size() < req.n_gen;
+        const bool eos_or_cap =
+            tok == weights_.eos_id || tok == weights_.eos_chat_id || (int) result.tokens.size() >= req.n_gen;
+        if (!eos_or_cap) {
+            int loop_p = 0, loop_reps = 0;
+            if (detect_inkling2_degenerate_loop(result.tokens, degenerate_min_run,
+                                                budget.forced_close() && !budget.injecting(),
+                                                loop_p, loop_reps)) {
+                result.degenerate_decode_close = true;
+                std::fprintf(stderr,
+                    "[inkling2][degenerate-decode] period=%d repeated %dx (%d tokens) — "
+                    "breaking decode loop at pos=%d out=%zu\n",
+                    loop_p, loop_reps, loop_p * loop_reps, pos, result.tokens.size());
+                return false;
+            }
+        }
+        return !eos_or_cap;
     };
 
     const auto t_dec0 = std::chrono::steady_clock::now();
