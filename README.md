@@ -43,6 +43,7 @@ Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on
 > - **Unfused Inkling 2 projection support** (`server/src/inkling2/inkling2_graph.cpp`): Adds fallback graph paths for models using separate `wq`, `wqkv_gate`, `attn_rel`, `attn_sink_proj`, `attn_k_conv_proj`, and `attn_v_conv_proj` tensors instead of fused `wqgrs` / `wk_dyn` / `wv_dyn` weights.
 > - **KV cache `DiskRead` move fix** (`server/src/server/kv/kv_cache.h`): Defines explicit default and defaulted move constructors/assignment operators for `DiskRead` to fix compilation with stricter C++ toolchains.
 > - **Inkling 2 degenerate-decode watchdog** (`server/src/inkling2/inkling2_backend.cpp`): Adds a periodic repetition detector (periods `1..80`, default `96`-token window, configurable or disabled with `LUCE_DEGENERATE_RUN_TOKENS=0`) so runaway token/pattern loops abort in ~1–2s instead of decoding to `max_tokens`.
+> - **Inkling 2 fast GPU-candidate penalties** (`server/src/inkling2/inkling2_backend.cpp`): Applies non-negative `presence_penalty`, `frequency_penalty`, and `repetition_penalty` directly on the GPU-extracted top-256 candidates (with automatic full-row fallback if penalized tail mass exceeds 2%), avoiding the full-vocab CPU copy slowdown when using anti-repetition penalties.
 
 ## Features
 

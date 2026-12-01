@@ -564,11 +564,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     }
 
     const bool is_greedy = sample_logits_is_argmax(req.sampler);
-    // Exact GPU top-candidate fast path for standard stochastic sampling (temp > 0, no penalties/grammar):
-    // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us (cuts non-greedy CPU stall from 17 ms -> 0.02 ms!).
+    const bool has_penalties =
+        req.sampler.rep_pen > 1.0f || req.sampler.freq_pen != 0.0f || req.sampler.pres_pen != 0.0f;
+    const bool non_negative_penalties =
+        req.sampler.freq_pen >= 0.0f && req.sampler.pres_pen >= 0.0f;
+    // Exact GPU top-candidate fast path for stochastic sampling (including non-negative penalties):
+    // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us, then applies penalties on those
+    // <=256 candidates on host unless tail mass grows >= 2% (cuts CPU fallback stall at 89k+ ctx!).
     const bool use_fast_gpu_sample = !is_greedy && req.sampler.temp > 0.0f &&
-        req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
-        req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
+        non_negative_penalties && req.sampler.constraint == nullptr;
     const float fast_temp = use_fast_gpu_sample ? req.sampler.temp : 0.0f;
     const int n_vocab = weights_.n_vocab_unpadded;
 
@@ -655,6 +659,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     };
     // Exact fast sampler over GPU-extracted top-256 candidates + exact full-vocab Z (auto-fallback to full row if needed!)
     std::vector<float> fallback_row;
+    std::vector<int32_t> pen_win;
     auto sample_row_fast = [&](const Inkling2ForwardOut & fr, int row_idx) -> int32_t {
         if (!fr.top_cands.empty()) {
             const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * 516;
@@ -669,27 +674,79 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                     std::memcpy(&cands[j].v, &rc[4 + 2 * j], sizeof(float));
                     cands[j].id = rc[4 + 2 * j + 1];
                 }
-                std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
-                    return a.v > b.v || (a.v == b.v && a.id < b.id);
-                });
-                const int k_lim = (req.sampler.top_k > 0 && req.sampler.top_k < cnt) ? req.sampler.top_k : cnt;
                 const float inv_t = 1.0f / std::max(req.sampler.temp, 1e-6f);
+                const bool apply_pen = has_penalties && !history.empty() && req.sampler.rep_window > 0;
+                double Z_eff = (double) Z;
+                float pmax = gmax;
+                double pen_cands_mass = 0.0;
+
+                if (apply_pen) {
+                    double raw_cands_mass = 0.0;
+                    for (int j = 0; j < cnt; ++j) {
+                        raw_cands_mass += std::exp((double) (cands[j].v - gmax) * inv_t);
+                    }
+                    const double tail_unscaled = std::max(0.0, (double) Z - raw_cands_mass);
+
+                    const size_t win = std::min<size_t>(history.size(), (size_t) req.sampler.rep_window);
+                    const int32_t * hsrc = history.data() + (history.size() - win);
+                    pen_win.clear();
+                    pen_win.reserve(win);
+                    for (size_t i = 0; i < win; ++i) {
+                        const int32_t tid = hsrc[i];
+                        if (tid >= 0 && tid < n_vocab) pen_win.push_back(tid);
+                    }
+                    std::sort(pen_win.begin(), pen_win.end());
+
+                    for (int j = 0; j < cnt; ++j) {
+                        const auto range = std::equal_range(pen_win.begin(), pen_win.end(), cands[j].id);
+                        const int count = (int) (range.second - range.first);
+                        if (count > 0) {
+                            if (req.sampler.rep_pen > 1.0f) {
+                                cands[j].v = (cands[j].v > 0.0f)
+                                    ? (cands[j].v / req.sampler.rep_pen)
+                                    : (cands[j].v * req.sampler.rep_pen);
+                            }
+                            cands[j].v -= req.sampler.freq_pen * count;
+                            cands[j].v -= req.sampler.pres_pen;
+                        }
+                    }
+
+                    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+                        return a.v > b.v || (a.v == b.v && a.id < b.id);
+                    });
+                    pmax = cands[0].v;
+                    for (int j = 0; j < cnt; ++j) {
+                        pen_cands_mass += std::exp((double) (cands[j].v - pmax) * inv_t);
+                    }
+                    const double tail_pen = tail_unscaled * std::exp((double) (gmax - pmax) * inv_t);
+                    Z_eff = pen_cands_mass + tail_pen;
+                } else {
+                    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
+                        return a.v > b.v || (a.v == b.v && a.id < b.id);
+                    });
+                }
+
+                const int k_lim = (req.sampler.top_k > 0 && req.sampler.top_k < cnt) ? req.sampler.top_k : cnt;
                 float probs[256];
                 double cum = 0.0;
                 int keep = 0;
-                for (int j = 0; j < k_lim; ++j) {
-                    const float p = std::exp((cands[j].v - gmax) * inv_t) / Z;
-                    probs[j] = p;
-                    cum += p;
-                    keep = j + 1;
-                    if (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) {
-                        break;
+                if (Z_eff > 0.0 && std::isfinite(Z_eff)) {
+                    for (int j = 0; j < k_lim; ++j) {
+                        const float p = (float) (std::exp((double) (cands[j].v - pmax) * inv_t) / Z_eff);
+                        probs[j] = p;
+                        cum += p;
+                        keep = j + 1;
+                        if (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) {
+                            break;
+                        }
                     }
                 }
-                const bool exact_ok =
-                    (req.sampler.top_k > 0 && cnt >= req.sampler.top_k) ||
-                    (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) ||
-                    (cum >= 0.9995);
+                const double pen_cov = apply_pen && Z_eff > 0.0 ? (pen_cands_mass / Z_eff) : 1.0;
+                const bool exact_ok = Z_eff > 0.0 && std::isfinite(Z_eff) &&
+                    (!apply_pen || pen_cov >= 0.98) &&
+                    ((req.sampler.top_k > 0 && cnt >= req.sampler.top_k) ||
+                     (req.sampler.top_p > 0.0f && req.sampler.top_p < 1.0f && cum >= req.sampler.top_p) ||
+                     (apply_pen ? (pen_cov >= 0.995) : (cum >= 0.9995)));
                 if (exact_ok && keep > 0 && cum > 0.0) {
                     std::uniform_real_distribution<double> u01(0.0, cum);
                     double r = u01(rng);
@@ -700,7 +757,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                     }
                 }
             }
-            // Rare fallback (flat high-temperature distribution): fetch only this single row
+            // Rare fallback (flat high-temperature distribution or heavy penalty tail): fetch only this single row
             if (fr.logits_dev) {
                 fallback_row.resize((size_t) n_vocab);
                 ggml_backend_tensor_get(fr.logits_dev, fallback_row.data(),
