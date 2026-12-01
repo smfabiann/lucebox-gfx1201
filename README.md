@@ -28,9 +28,17 @@ Lucebox is an open-source inference engine for AMD's R9700 and Ryzen AI MAX+, on
 > ### About this fork (`gfx1201-rx9070xt`)
 > Upstream [Luce-Org/lucebox](https://github.com/Luce-Org/lucebox) is built primarily around the **AMD Radeon AI PRO R9700** and **Ryzen AI MAX+** hardware. This fork adapts the engine for consumer **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM)** setups—see the [`gfx1201-rx9070xt`](../../tree/gfx1201-rx9070xt) branch for the code changes:
 >
-> - **Target model & long-context capability:** Tested with **Inkling 2 Mini** using **ISTA-DASLab (`IQ3_S`)** weights (and optional `Inkling-2-Mini-Uncensored-LoRA.gguf` rank-1 LoRA). On a single 16 GB RX 9070 XT, it is possible to run **192k–256k context** (`q8_0` KV cache, 100% GPU, zero CPU offload) reliably at high speeds. *(Reference `llama.cpp` `gfx1201` speeds below; a Lucebox benchmark & comparison table will be added later):*
->   - **Base `ISTA-DASLab IQ3_S` (`llama.cpp`, 256k context, `q8_0` KV):** `1342.52 t/s` (`pp512`) / `1311.74 t/s` (`pp2048`) prefill, `59.01 t/s` (`tg128`) / `57.40 t/s` avg decode, and `1072.48 t/s` prefill / `52.05 t/s` decode at 39k context (`305 MiB` free VRAM).
->   - **With Uncensored rank-1 LoRA (`llama.cpp`):** `1112–1128 t/s` prefill and `53.0–53.19 t/s` decode (`262 MiB` free VRAM post-5k).
+> - **Target model & long-context capability (RX 9070 XT 16 GB, full GPU, `q8_0` KV):** Benchmarked on a single **AMD Radeon RX 9070 XT (`gfx1201`, 16,304 MiB VRAM)** with **monitors disconnected from the discrete GPU** (display driven by the Ryzen 7 7700 iGPU, leaving `~57 MiB` idle VRAM on `hip:0` so virtually the entire 16 GB card is dedicated to inference) using Abiray's **Inkling-2-Mini Unbound Uncensored v3.1 (`GSQ-RCO-IQ3_XXS`, `10.125 GiB`)** with zero CPU offload:
+>   - **Recommended 256k balanced speed + context (`--max-ctx 262144 --chunk 512`, `LUCE_INKLING2_WF_CHUNK=512`, `q8_0` KV):** `2,567 tok/s` (~6k) / `2,470 tok/s` (~23k) / `2,332 tok/s` (~47k) prefill; `73.3 tok/s` (short) / `60.9 tok/s` (~6k) / `56.3 tok/s` (~23k) / `50.9 tok/s` (~47k) decode; `15,257 MiB` loaded, `15,973 MiB` peak (`331 MiB` free at ~47k tokens, all needle-in-a-haystack probes PASS).
+>   - **Other tested full-GPU `q8_0` presets on `IQ3_XXS`:**
+>     - `288k` max context (`--max-ctx 294912 --chunk 256`, `LUCE_INKLING2_WF_CHUNK=256`): `1,611–1,789 tok/s` prefill, `51.6–73.1 tok/s` decode (`73 MiB` free at ~47k peak, needle PASS).
+>     - `224k` max prefill (`--max-ctx 229376`, default `wf=1024`): `2,968–3,066 tok/s` prefill, `56.0–73.4 tok/s` decode (`485 MiB` free at peak).
+>     - `192k` max prefill + headroom (`--max-ctx 196608`, default `wf=1024`): `2,753–3,066 tok/s` prefill, `51.1–72.9 tok/s` decode (`987 MiB` free at ~46k peak).
+>   - **Reference comparison (`llama.cpp` `gfx1201`, same `IQ3_XXS` model, 256k `q8_0`, full GPU `-ub 512`):** `1,539–1,747 tok/s` prefill and `49.2–57.1 tok/s` decode (`694 MiB` free at ~48k peak) — Lucebox achieves ~`1.5x` faster prefill and ~`1.28x` faster short decode.
+>   - **Reproduce:** see [`server/scripts/serve_inkling2_unbound_rx9070xt_256k.sh`](server/scripts/serve_inkling2_unbound_rx9070xt_256k.sh):
+>     ```bash
+>     ./server/scripts/serve_inkling2_unbound_rx9070xt_256k.sh /path/to/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_XXS.gguf
+>     ```
 > - **GPU `Q4_K` `get_rows` kernel** (`server/deps/llama.cpp/ggml/src/ggml-cuda/getrows.cu`): Implements `k_get_rows_q4_K` / `get_rows_cuda_q4_K` for `GGML_TYPE_Q4_K` so quantized `Q4_K` row/embedding lookups execute natively on the GPU.
 > - **Unfused Inkling 2 projection support** (`server/src/inkling2/inkling2_graph.cpp`): Adds fallback graph paths for models using separate `wq`, `wqkv_gate`, `attn_rel`, `attn_sink_proj`, `attn_k_conv_proj`, and `attn_v_conv_proj` tensors instead of fused `wqgrs` / `wk_dyn` / `wv_dyn` weights.
 > - **KV cache `DiskRead` move fix** (`server/src/server/kv/kv_cache.h`): Defines explicit default and defaulted move constructors/assignment operators for `DiskRead` to fix compilation with stricter C++ toolchains.
